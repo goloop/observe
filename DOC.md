@@ -119,6 +119,8 @@ This keeps both packages independent and zero-dependency.
 ## Concurrency
 
 The `Registry` is safe for concurrent use: `Check` takes a write lock; `Health`,
+Overlapping readiness probes share each active check until it returns. A waiting request can leave on its own deadline.
+
 `Ready` and `Build` take a read lock and run checks on a copied snapshot, so
 registering and serving concurrently is safe.
 

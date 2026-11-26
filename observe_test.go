@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -56,12 +57,13 @@ func TestReadyRedactsByDefault(t *testing.T) {
 
 func TestReadyBoundedByHungCheck(t *testing.T) {
 	// A check that ignores its context must not block the handler past the
-	// per-check timeout: runOne returns ctx.Err() while the check goroutine
-	// keeps hanging.
+	// per-check timeout, even when another probe arrives while it is hung.
 	r := New(WithCheckTimeout(20 * time.Millisecond))
 	release := make(chan struct{})
 	defer close(release)
+	var calls atomic.Int32
 	r.Check("hung", func(context.Context) error {
+		calls.Add(1)
 		<-release // ignores ctx entirely
 		return nil
 	})
@@ -75,6 +77,9 @@ func TestReadyBoundedByHungCheck(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Ready blocked on a hung check past the per-check timeout")
+	}
+	if r.Ready(context.Background()).OK() || calls.Load() != 1 {
+		t.Fatalf("repeated probe started %d checks or returned healthy", calls.Load())
 	}
 }
 
