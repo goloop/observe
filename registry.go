@@ -16,7 +16,7 @@ type Check func(ctx context.Context) error
 // runs the registered dependency checks. It is safe for concurrent use.
 type Registry struct {
 	mu     sync.RWMutex
-	checks map[string]Check
+	checks map[string]*registeredCheck
 	order  []string
 
 	service      string
@@ -28,7 +28,7 @@ type Registry struct {
 // New creates a Registry.
 func New(opts ...Option) *Registry {
 	r := &Registry{
-		checks:       make(map[string]Check),
+		checks:       make(map[string]*registeredCheck),
 		checkTimeout: defaultCheckTimeout,
 		// Redact check error details by default: a health endpoint is often
 		// reachable more widely than intended, and check errors carry
@@ -53,7 +53,7 @@ func (r *Registry) Check(name string, fn Check) {
 	if _, ok := r.checks[name]; !ok {
 		r.order = append(r.order, name)
 	}
-	r.checks[name] = fn
+	r.checks[name] = &registeredCheck{fn: fn}
 }
 
 // Build returns the configured build info.
@@ -91,7 +91,7 @@ func (r *Registry) Ready(ctx context.Context) Status {
 func (r *Registry) runChecks(ctx context.Context) (map[string]CheckResult, bool) {
 	r.mu.RLock()
 	names := append([]string(nil), r.order...)
-	checks := make(map[string]Check, len(names))
+	checks := make(map[string]*registeredCheck, len(names))
 	for _, n := range names {
 		checks[n] = r.checks[n]
 	}
@@ -110,7 +110,7 @@ func (r *Registry) runChecks(ctx context.Context) (map[string]CheckResult, bool)
 
 	for _, n := range names {
 		wg.Add(1)
-		go func(name string, fn Check) {
+		go func(name string, check *registeredCheck) {
 			defer wg.Done()
 
 			cctx := ctx
@@ -121,7 +121,7 @@ func (r *Registry) runChecks(ctx context.Context) (map[string]CheckResult, bool)
 			}
 
 			start := time.Now()
-			err := runOne(cctx, fn)
+			err := check.run(cctx)
 			res := CheckResult{
 				Status:    statusOK,
 				LatencyMS: time.Since(start).Milliseconds(),
@@ -146,24 +146,45 @@ func (r *Registry) runChecks(ctx context.Context) (map[string]CheckResult, bool)
 	return results, allOK
 }
 
-// runOne executes a single check, bounded by ctx and isolated from panics. A
-// check that hangs past the deadline yields ctx.Err() without blocking the
-// handler (the check goroutine leaks, but readiness still answers), and a
-// panicking check yields an error instead of crashing the process.
-func runOne(ctx context.Context, fn Check) error {
-	done := make(chan error, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				done <- fmt.Errorf("check panicked: %v", r)
-			}
-		}()
-		done <- fn(ctx)
-	}()
+type registeredCheck struct {
+	fn     Check
+	mu     sync.Mutex
+	active *checkRun
+}
+
+type checkRun struct {
+	done chan struct{}
+	err  error
+}
+
+// Overlapping probes share one invocation, including one that has outlived
+// its caller's deadline. Each waiter can still leave on its own deadline.
+func (c *registeredCheck) run(ctx context.Context) error {
+	c.mu.Lock()
+	run := c.active
+	if run == nil {
+		run = &checkRun{done: make(chan struct{})}
+		c.active = run
+		go c.execute(ctx, run)
+	}
+	c.mu.Unlock()
 	select {
-	case err := <-done:
-		return err
+	case <-run.done:
+		return run.err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (c *registeredCheck) execute(ctx context.Context, run *checkRun) {
+	defer func() {
+		if p := recover(); p != nil {
+			run.err = fmt.Errorf("check panicked: %v", p)
+		}
+		c.mu.Lock()
+		c.active = nil
+		close(run.done)
+		c.mu.Unlock()
+	}()
+	run.err = c.fn(ctx)
 }
