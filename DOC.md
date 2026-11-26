@@ -136,3 +136,7 @@ log aggregation. It stays compatible with those without depending on them.
 ## Release v1.0.0
 
 Publish the existing health check API as version 1.0.0. The v1 release keeps the existing import path and public API. Future incompatible changes require a new major version.
+
+## Usage notes
+
+Concurrent readiness requests share a running check. Each caller can stop waiting independently. WithCheckTimeout(0) disables the per-call timeout.
